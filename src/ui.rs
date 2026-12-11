@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::autostart;
+use crate::calendar;
 use crate::config::Config;
 use crate::fonts::FontSet;
 use crate::holiday;
@@ -18,6 +19,10 @@ pub const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_SHOW: u32 = WM_APP + 2;
 /// 计划任务 / 开机自启拉起的第二个进程给已有实例发的「立刻判定是否提醒」
 pub const WM_APP_FIRE: u32 = WM_APP + 3;
+/// 霸屏窗口里点了「我发誓我已经打卡成功了」→ 主面板刷新留痕
+pub const WM_APP_CONFIRMED: u32 = WM_APP + 4;
+/// 校准放假安排窗口保存后 → 主面板刷新今日说明
+pub const WM_APP_CAL_SAVED: u32 = WM_APP + 5;
 
 const ID_TITLE: i32 = 1001;
 const ID_EDIT: i32 = 1002;
@@ -30,10 +35,15 @@ const ID_BTN_START: i32 = 1011;
 const ID_BTN_HIDE: i32 = 1012;
 const ID_BTN_TEST: i32 = 1013;
 const ID_BTN_EXIT: i32 = 1014;
+const ID_BTN_CAL: i32 = 1015;
 
 const TIMER_TICK: usize = 1;
 /// 到点后多久之内仍然补提醒（防止机器睡眠/休眠错过那一分钟）
 const CATCHUP_MINUTES: i32 = 90;
+/// 提前几分钟弹托盘气泡
+const BUBBLE_LEAD_MINUTES: i32 = 5;
+/// 提前几分钟让托盘图标开始闪
+const FLASH_LEAD_MINUTES: i32 = 2;
 
 /// 颜色（与原版 Tk 界面一致）
 pub const C_RED: &str = "#e74c3c";
@@ -64,6 +74,7 @@ pub struct Layout {
     pub hide: RECT,
     pub test: RECT,
     pub exit: RECT,
+    pub cal: RECT,
     pub hint: RECT,
     pub client: (i32, i32),
 }
@@ -85,8 +96,9 @@ fn layout(dpi: i32) -> Layout {
         hide: RECT::new(s(218), s(238), s(380), s(282)),
         test: RECT::new(s(40), s(292), s(202), s(336)),
         exit: RECT::new(s(218), s(292), s(380), s(336)),
-        hint: RECT::new(s(16), s(344), s(404), s(362)),
-        client: (s(420), s(372)),
+        cal: RECT::new(s(16), s(342), s(404), s(372)),
+        hint: RECT::new(s(16), s(376), s(404), s(406)),
+        client: (s(420), s(412)),
     }
 }
 
@@ -106,17 +118,36 @@ pub struct App {
     pub h_check: HWND,
     pub h_status: HWND,
     pub h_today: HWND,
+    pub h_hint: HWND,
     pub h_btn_auto: HWND,
     pub h_btn_start: HWND,
+    pub h_btn_cal: HWND,
     pub status_color: COLORREF,
     pub status_text: String,
     pub brush_white: HBRUSH,
     pub icon: HICON,
+    /// 16:57 闪烁用的报警图标
+    pub icon_alert: HICON,
+    /// 今天已经弹过几点的气泡（用过一次就不再弹）
+    pub bubble_day: Option<i64>,
+    /// 托盘图标当前是不是报警态
+    pub flash_on: bool,
     pub tray_added: bool,
     pub busy: bool,
 }
 
 static STATE: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
+
+fn last_confirm_text() -> Option<String> {
+    let p = crate::config::config_dir().join("last_confirm.txt");
+    let s = std::fs::read_to_string(p).ok()?;
+    let s = s.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
 
 pub fn state() -> *mut App {
     STATE.load(Ordering::Relaxed)
@@ -196,12 +227,17 @@ impl App {
             h_check: 0,
             h_status: 0,
             h_today: 0,
+            h_hint: 0,
             h_btn_auto: 0,
             h_btn_start: 0,
+            h_btn_cal: 0,
             status_color: hex(C_RED),
             status_text: String::new(),
             brush_white: CreateSolidBrush(hex(C_WHITE)),
             icon,
+            icon_alert: tray::make_icon_alert(dpi),
+            bubble_day: None,
+            flash_on: false,
             tray_added: false,
             busy: false,
         };
@@ -277,11 +313,25 @@ impl App {
         let (x, y, w, h) = r4(&l.exit);
         self.owner_button(hwnd, ID_BTN_EXIT, "彻底退出程序", C_GRAY, C_GRAY_TEXT, f_btn, x, y, w, h);
 
+        let (x, y, w, h) = r4(&l.cal);
+        self.h_btn_cal = self.owner_button(
+            hwnd,
+            ID_BTN_CAL,
+            "校准放假安排（补班日 / 单位放假点这里）",
+            "#ecf0f1",
+            "#2c3e50",
+            f_small,
+            x,
+            y,
+            w,
+            h,
+        );
+
         let (x, y, w, h) = r4(&l.hint);
-        create_child(
+        self.h_hint = create_child(
             hwnd,
             "STATIC",
-            "提示：关窗即隐藏到右下角托盘，托盘图标右键可退出",
+            "",
             SS_CENTER | SS_NOPREFIX,
             0,
             ID_HINT,
@@ -295,6 +345,7 @@ impl App {
         self.task_on = self.autostart_on && autostart::task_exists();
         self.refresh_autostart_label();
         self.refresh_today();
+        self.refresh_hint();
         self.update_status();
 
         if self.icon != 0 {
@@ -373,6 +424,18 @@ impl App {
             "（未启用节假日过滤，每天都会提醒）".to_string()
         };
         set_text(self.h_today, &format!("{head}{tail}"));
+    }
+
+    /// 底部小字：上次确认打卡的时间 + 托盘提示。
+    pub fn refresh_hint(&self) {
+        let mut text = match last_confirm_text() {
+            Some(t) => format!("上次确认打卡：{t} ｜ 关窗即隐藏到托盘，右键托盘图标可退出"),
+            None => "提示：关窗即隐藏到右下角托盘，托盘图标右键可退出".to_string(),
+        };
+        if self.autostart_on && autostart::task_stale() {
+            text = "⚠ 计划任务的路径已过期（换过目录？）点上面「开机自启」按钮重装".to_string();
+        }
+        set_text(self.h_hint, &text);
     }
 
     pub fn update_status(&mut self) {
@@ -481,6 +544,7 @@ impl App {
         }
         let target = (self.cfg.hour * 60 + self.cfg.minute) as i32;
         let cur = now.minutes();
+        unsafe { self.tick_preview(now, target, cur, today) };
         if self.last_triggered == Some(today) {
             self.update_status();
             return;
@@ -507,6 +571,7 @@ impl App {
         self.cfg.save();
         crate::log::write("触发霸屏提醒（常驻监控）");
         unsafe {
+            self.restore_tray_icon();
             reminder::show(self.hwnd, self.dpi);
             self.update_status();
             self.refresh_tray_tip();
@@ -539,16 +604,61 @@ impl App {
         self.cfg.last_reminder = today;
         self.cfg.save();
         crate::log::write("兜底触发霸屏提醒（计划任务 / 二次拉起）");
+        self.restore_tray_icon();
         reminder::show(self.hwnd, self.dpi);
         self.update_status();
         self.refresh_tray_tip();
     }
 
+    /// 16:54 的气泡预告 + 16:57 的托盘图标闪动（都是霸屏之前的铺垫）。
+    unsafe fn tick_preview(&mut self, now: timeutil::LocalNow, target: i32, cur: i32, today: i64) {
+        if !self.running {
+            return;
+        }
+        let lead = target - BUBBLE_LEAD_MINUTES;
+        if cur >= lead && cur < target && self.bubble_day != Some(today) {
+            self.bubble_day = Some(today);
+            let rest = (target - cur).max(1);
+            let title = format!("打卡倒计时 {rest} 分钟");
+            let text = format!(
+                "还有 {} 分钟到 {:02}:{:02}，记得打卡。点这条打开面板。",
+                rest, self.cfg.hour, self.cfg.minute
+            );
+            tray::balloon(self.hwnd, &title, &text);
+            crate::log::write(&format!("已弹出 {rest} 分钟预告气泡"));
+        }
+
+        let flash_from = target - FLASH_LEAD_MINUTES;
+        if cur >= flash_from && cur < target {
+            let on = now.second % 2 == 0;
+            if on != self.flash_on {
+                self.flash_on = on;
+                tray::set_icon(self.hwnd, if on { self.icon_alert } else { self.icon });
+            }
+        } else if self.flash_on {
+            self.flash_on = false;
+            tray::set_icon(self.hwnd, self.icon);
+        }
+    }
+
+    /// 弹霸屏之前：把气泡收掉、图标恢复，别让通知中心留着旧提示。
+    unsafe fn restore_tray_icon(&mut self) {
+        tray::clear_balloon(self.hwnd);
+        if self.flash_on {
+            self.flash_on = false;
+            tray::set_icon(self.hwnd, self.icon);
+        }
+    }
+
     pub unsafe fn show_reminder(&mut self) {
+        self.restore_tray_icon();
         reminder::show(self.hwnd, self.dpi);
     }
 
     pub unsafe fn restore(&mut self) {
+        // 面板每次被叫起来都重算「今日判定 + 底部提示」，提权重装任务后立刻能变回正常
+        self.refresh_today();
+        self.refresh_hint();
         ShowWindow(self.hwnd, SW_SHOWNORMAL);
         SetForegroundWindow(self.hwnd);
     }
@@ -572,6 +682,37 @@ impl App {
     }
 
     pub unsafe fn toggle_autostart(&mut self) {
+        // 任务里的 exe 路径过期（换过目录 / 改过名）：直接提权重装，不折腾开关
+        if self.autostart_on && autostart::task_stale() {
+            let verb = wide("runas");
+            let file = wide(&autostart::exe_path());
+            let params = wide("--install-task");
+            let rc = ShellExecuteW(
+                self.hwnd,
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                std::ptr::null(),
+                1,
+            );
+            if rc as isize <= 32 {
+                message_box(
+                    self.hwnd,
+                    "提权被取消，计划任务仍然指向旧路径。\n\n下次打开面板再点一次这个按钮即可。",
+                    "未修复",
+                    MB_OK | MB_ICONWARNING | MB_TOPMOST,
+                );
+            } else {
+                crate::log::write("计划任务路径过期，已请求提权重装（UAC）");
+                message_box(
+                    self.hwnd,
+                    "已弹出 UAC 授权窗口：点「是」后计划任务会重建为当前路径。",
+                    "修复计划任务",
+                    MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+                );
+            }
+            return;
+        }
         if self.autostart_on {
             match autostart::disable_all() {
                 Ok(note) => {
@@ -686,6 +827,10 @@ impl App {
         if self.icon != 0 {
             DeleteObject(self.icon as HGDIOBJ);
             self.icon = 0;
+        }
+        if self.icon_alert != 0 {
+            DeleteObject(self.icon_alert as HGDIOBJ);
+            self.icon_alert = 0;
         }
         if self.brush_white != 0 {
             DeleteObject(self.brush_white as HGDIOBJ);
@@ -823,6 +968,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
                 ID_BTN_AUTO => a.toggle_autostart(),
+                ID_BTN_CAL => calendar::open(a.hwnd, a.dpi),
                 ID_CHECK => {
                     if code == 0 {
                         a.cfg.avoid_holidays = SendMessageW(a.h_check, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -875,11 +1021,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TRAY => {
             if !state().is_null() {
                 let a = app();
-                match lp as u32 {
-                    WM_LBUTTONDBLCLK | WM_LBUTTONUP => a.restore(),
-                    WM_RBUTTONUP => tray::show_menu(hwnd, a.running, a.autostart_on),
-                    _ => {}
+                // 点一下气泡正文 = 打开面板（气泡本身由系统自己消失）
+                if lp as usize == NIN_BALLOONUSERCLICK {
+                    a.restore();
+                } else {
+                    match lp as u32 {
+                        WM_LBUTTONDBLCLK | WM_LBUTTONUP => a.restore(),
+                        WM_RBUTTONUP => tray::show_menu(hwnd, a.running, a.autostart_on),
+                        _ => {}
+                    }
                 }
+            }
+            0
+        }
+        WM_APP_CONFIRMED => {
+            if !state().is_null() {
+                app().refresh_hint();
+            }
+            0
+        }
+        WM_APP_CAL_SAVED => {
+            if !state().is_null() {
+                let a = app();
+                a.refresh_today();
+                a.update_status();
             }
             0
         }
