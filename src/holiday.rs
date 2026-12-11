@@ -69,8 +69,8 @@ fn key(d: &Date) -> String {
     format!("{:02}{:02}", d.m, d.d)
 }
 
-/// 判定某天是否工作日（含调休）。
-pub fn is_workday(d: &Date) -> bool {
+/// 只按内置国务院表判定（不含用户手动校准）。
+pub fn builtin_workday(d: &Date) -> bool {
     let k = key(d);
     if let Some(rule) = RULES.iter().find(|r| r.year == d.y) {
         if rule.off.iter().any(|x| *x == k) {
@@ -85,8 +85,16 @@ pub fn is_workday(d: &Date) -> bool {
     !d.is_weekend()
 }
 
+/// 最终判定：用户在「校准放假安排」里勾过的优先，其次内置表。
+pub fn is_workday(d: &Date) -> bool {
+    crate::days::effective_workday(d)
+}
+
 /// 给界面用的中文说明。
 pub fn describe(d: &Date) -> &'static str {
+    if let Some(v) = crate::days::override_for(d) {
+        return if v { "手动标记：上班" } else { "手动标记：放假" };
+    }
     let k = key(d);
     if let Some(rule) = RULES.iter().find(|r| r.year == d.y) {
         if rule.off.iter().any(|x| *x == k) {
