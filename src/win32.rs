@@ -246,6 +246,7 @@ pub const BM_SETCHECK: u32 = 0x00F1;
 pub const BM_GETCHECK: u32 = 0x00F0;
 pub const BST_CHECKED: isize = 1;
 
+pub const DT_LEFT: u32 = 0x0000_0000;
 pub const DT_CENTER: u32 = 0x0000_0001;
 pub const DT_RIGHT: u32 = 0x0000_0002;
 pub const DT_VCENTER: u32 = 0x0000_0004;
@@ -279,6 +280,7 @@ pub const NIM_DELETE: u32 = 2;
 pub const NIF_MESSAGE: u32 = 0x01;
 pub const NIF_ICON: u32 = 0x02;
 pub const NIF_TIP: u32 = 0x04;
+pub const NIF_INFO: u32 = 0x10;
 
 pub const SWP_NOSIZE: u32 = 0x0001;
 pub const SWP_NOMOVE: u32 = 0x0002;
@@ -362,6 +364,30 @@ pub struct PROCESS_INFORMATION {
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 抢前台用：临时关闭「前台锁」超时（Win2000 起就有）。
+pub const SPI_GETFOREGROUNDLOCKTIMEOUT: u32 = 0x2000;
+pub const SPI_SETFOREGROUNDLOCKTIMEOUT: u32 = 0x2001;
+
+pub const FLASHW_TRAY: u32 = 0x0000_0002;
+pub const FLASHW_ALL: u32 = 0x0000_0003;
+pub const FLASHW_TIMERNOFG: u32 = 0x0000_000C;
+
+pub const NIIF_NONE: u32 = 0x0000_0000;
+pub const NIIF_INFO: u32 = 0x0000_0001;
+pub const NIIF_NOSOUND: u32 = 0x0000_0010;
+
+/// 气泡被点了一下（托盘回调里拿到的 lParam）。
+pub const NIN_BALLOONUSERCLICK: usize = 0x0405;
+
+#[repr(C)]
+pub struct FLASHWINFO {
+    pub cbSize: UINT,
+    pub hwnd: HWND,
+    pub dwFlags: DWORD,
+    pub uCount: UINT,
+    pub dwTimeout: DWORD,
+}
+
 /* ------------------------------- 导入 ------------------------------- */
 
 #[link(name = "kernel32")]
@@ -387,6 +413,7 @@ extern "system" {
     ) -> BOOL;
     pub fn WaitForSingleObject(h: isize, ms: u32) -> u32;
     pub fn GetExitCodeProcess(h: isize, code: *mut u32) -> BOOL;
+    pub fn GetCurrentThreadId() -> u32;
 }
 
 #[link(name = "user32")]
@@ -460,6 +487,12 @@ extern "system" {
     pub fn GetFocus() -> HWND;
     pub fn MessageBeep(kind: UINT) -> BOOL;
     pub fn SystemParametersInfoW(action: UINT, param: UINT, pv: *mut c_void, winini: UINT) -> BOOL;
+    pub fn GetForegroundWindow() -> HWND;
+    pub fn SetActiveWindow(h: HWND) -> HWND;
+    pub fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: BOOL) -> BOOL;
+    pub fn GetWindowThreadProcessId(h: HWND, pid: *mut u32) -> u32;
+    pub fn FlashWindowEx(info: *const FLASHWINFO) -> BOOL;
+    pub fn IsIconic(h: HWND) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -517,6 +550,7 @@ extern "system" {
     ) -> i32;
     pub fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
     pub fn GetStockObject(index: i32) -> HGDIOBJ;
+    pub fn FrameRect(hdc: HDC, rc: *const RECT, brush: HBRUSH) -> i32;
     pub fn BitBlt(
         hdc: HDC,
         x: i32,
