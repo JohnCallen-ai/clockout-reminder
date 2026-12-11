@@ -14,11 +14,18 @@ const ID_CHK: i32 = 2001;
 const ID_BTN_CLOSE: i32 = 2002;
 const ID_BTN_OPEN: i32 = 2003;
 
+/// 抢前台的定时器：每 500ms 检查一次，连续 12 次（约 6 秒）。
+const TIMER_FG: usize = 7;
+const FG_TRIES: i32 = 12;
+
 const DINGTALK_SCHEME: &str = "dingtalk://dingtalkclient/page/link?url=https://attend.dingtalk.com/attend/index.html";
 
 struct Reminder {
     hwnd: HWND,
+    owner: HWND,
     dpi: i32,
+    /// 还剩几次抢前台的机会
+    fg_left: i32,
     h_check: HWND,
     h_btn_close: HWND,
     h_btn_open: HWND,
@@ -47,7 +54,7 @@ fn is_open() -> bool {
 }
 
 /// 打开霸屏窗口；已经开着就只把它顶到最前面。
-pub unsafe fn show(_parent: HWND, dpi: i32) {
+pub unsafe fn show(parent: HWND, dpi: i32) {
     if is_open() {
         let r = cur();
         ShowWindow(r.hwnd, SW_SHOW);
@@ -124,7 +131,9 @@ pub unsafe fn show(_parent: HWND, dpi: i32) {
 
     let state = Box::new(Reminder {
         hwnd,
+        owner: parent,
         dpi,
+        fg_left: FG_TRIES,
         h_check: 0,
         h_btn_close: 0,
         h_btn_open: 0,
@@ -191,13 +200,84 @@ pub unsafe fn show(_parent: HWND, dpi: i32) {
     );
 
     ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
     UpdateWindow(hwnd);
     SetFocus(hwnd);
 
-    // 提示音（系统自带，不需要 wav 文件）
-    let alias = wide("SystemExclamation");
-    PlaySoundW(alias.as_ptr(), 0, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+    // 先把 16:54 那条气泡收掉，别让 Win10 通知中心里留着过期提示
+    crate::tray::clear_balloon(parent);
+
+    // 不管前台是全屏文档、F11 浏览器还是 PPT 演示，都要真的顶到最前；
+    // 抢不到就隔 500ms 再抢，共 6 秒。
+    force_foreground(hwnd);
+    SetTimer(hwnd, TIMER_FG, 500, std::ptr::null());
+}
+
+/// 三层抢前台（全部是 Win2000 起就有的老 API）：
+///   1. SPI_SETFOREGROUNDLOCKTIMEOUT 临时置 0，绕开「前台锁」；
+///   2. AttachThreadInput 挂到当前前台线程上再 SetForegroundWindow；
+///   3. 重新声明 HWND_TOPMOST。
+/// 锁屏状态（安全桌面）盖不上去，这是系统行为。
+unsafe fn force_foreground(hwnd: HWND) -> bool {
+    let mut old: u32 = 0;
+    SystemParametersInfoW(
+        SPI_GETFOREGROUNDLOCKTIMEOUT,
+        0,
+        &mut old as *mut u32 as *mut std::ffi::c_void,
+        0,
+    );
+    SystemParametersInfoW(
+        SPI_SETFOREGROUNDLOCKTIMEOUT,
+        0,
+        old as usize as *mut std::ffi::c_void,
+        0,
+    );
+
+    let fg = GetForegroundWindow();
+    let mut ok = fg == hwnd;
+    if fg != 0 && fg != hwnd {
+        let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+        let my_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0;
+        ok = SetForegroundWindow(hwnd) != 0;
+        if attached {
+            AttachThreadInput(my_tid, fg_tid, 0);
+        }
+    }
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+    );
+    if !ok {
+        ok = SetForegroundWindow(hwnd) != 0;
+    }
+    SystemParametersInfoW(
+        SPI_SETFOREGROUNDLOCKTIMEOUT,
+        old,
+        old as usize as *mut std::ffi::c_void,
+        0,
+    );
+    ok
+}
+
+/// 记录「用户确认已打卡」的时间，面板上会显示，事后能核对。
+unsafe fn write_confirm(owner: HWND) {
+    let n = crate::timeutil::now();
+    let text = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        n.date.y, n.date.m, n.date.d, n.hour, n.minute
+    );
+    let dir = crate::config::config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("last_confirm.txt"), &text);
+    crate::log::write(&format!("用户勾选承诺并关闭霸屏：确认打卡 {text}"));
+    if owner != 0 {
+        PostMessageW(owner, crate::ui::WM_APP_CONFIRMED, 0, 0);
+    }
 }
 
 unsafe fn register_class() -> bool {
@@ -354,6 +434,7 @@ unsafe fn destroy() {
         return;
     }
     let r = Box::from_raw(ptr);
+    KillTimer(r.hwnd, TIMER_FG);
     DeleteObject(r.f_big as HGDIOBJ);
     DeleteObject(r.f_sub as HGDIOBJ);
     DeleteObject(r.f_promise as HGDIOBJ);
@@ -395,6 +476,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        WM_TIMER => {
+            if wp == TIMER_FG && is_open() {
+                let r = cur();
+                if GetForegroundWindow() == r.hwnd {
+                    KillTimer(hwnd, TIMER_FG);
+                } else {
+                    force_foreground(r.hwnd);
+                    r.fg_left -= 1;
+                    if r.fg_left <= 0 {
+                        KillTimer(hwnd, TIMER_FG);
+                        // 6 秒还抢不到前台（例如独占全屏的游戏），退化为闪任务栏
+                        let fi = FLASHWINFO {
+                            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                            hwnd,
+                            dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                            uCount: 12,
+                            dwTimeout: 0,
+                        };
+                        FlashWindowEx(&fi);
+                        crate::log::write("警告：霸屏窗口 6 秒内未能抢到前台，已改为闪烁任务栏");
+                    }
+                }
+            }
+            0
+        }
         WM_COMMAND => {
             if !is_open() {
                 return 0;
@@ -412,6 +518,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 ID_BTN_CLOSE => {
                     if code == 0 && SendMessageW(r.h_check, BM_GETCHECK, 0, 0) == BST_CHECKED {
+                        write_confirm(r.owner);
                         DestroyWindow(hwnd);
                     }
                 }
