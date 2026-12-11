@@ -171,7 +171,6 @@ pub fn apply_font(hwnd: HWND, font: HFONT) {
 }
 
 /// 创建子控件：类名 + 文本 + 样式
-#[allow(clippy::too_many_arguments)]
 pub fn create_child(
     parent: HWND,
     class: &str,
