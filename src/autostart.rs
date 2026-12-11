@@ -46,16 +46,51 @@ fn open_key(sam: u32) -> Option<isize> {
     }
 }
 
-/// 注册表里是否已经有自启项。
-pub fn is_enabled() -> bool {
-    let Some(key) = open_key(KEY_QUERY_VALUE) else { return false };
+/// 读回自启项里真正写的命令（形如 `"D:\Tools\打卡\x64.exe" --autorun`）。
+pub fn current_command() -> Option<String> {
+    let key = open_key(KEY_QUERY_VALUE)?;
     let name = wide(VALUE_NAME);
     let mut len: u32 = 0;
     let rc = unsafe {
         RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut len)
     };
+    if rc != ERROR_SUCCESS || len == 0 {
+        unsafe { RegCloseKey(key) };
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize + 2];
+    let mut kind: u32 = 0;
+    let rc = unsafe {
+        RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, buf.as_mut_ptr(), &mut len)
+    };
     unsafe { RegCloseKey(key) };
-    rc == ERROR_SUCCESS && len > 0
+    if rc != ERROR_SUCCESS || len == 0 {
+        return None;
+    }
+    let units: Vec<u16> = buf[..len as usize]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    if units.is_empty() {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+/// 注册表里有没有这一项（不管它指向哪个 exe）。
+#[allow(dead_code)]
+pub fn is_registered() -> bool {
+    current_command().is_some()
+}
+
+/// 自启项是否真的有效：必须存在，**而且指向当前这个 exe**。
+///
+/// v2.1 只看「有没有这一项」，exe 一改名或换个目录，注册表里还留着旧路径，
+/// 程序仍然报告「自启正常」，开机根本拉不起来 —— 这里改成比路径。
+pub fn is_enabled() -> bool {
+    matches!(current_command(), Some(v) if v.eq_ignore_ascii_case(&command_line()))
 }
 
 pub fn enable() -> Result<(), String> {
@@ -137,6 +172,44 @@ fn run_hidden(cmdline: &str) -> Option<u32> {
     }
 }
 
+/// 任务路径标记：记录上次写进计划任务的 exe 路径。
+///
+/// 计划任务是提权创建的，普通权限下改不了（ACL 归管理员组），所以没法
+/// 像注册表那样悄悄自我重写。这里记一个标记文件，启动时一比就知道
+/// 任务里的路径是不是旧的，需要时提示用户点一下按钮提权重装。
+fn task_marker_path() -> std::path::PathBuf {
+    crate::config::config_dir().join("task_path.txt")
+}
+
+fn task_marker() -> Option<String> {
+    let s = std::fs::read_to_string(task_marker_path()).ok()?;
+    let s = s.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn mark_task_path() {
+    let dir = crate::config::config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(task_marker_path(), exe_path());
+}
+
+/// 计划任务里的路径是不是已经过期（exe 被改名 / 换了目录）。
+pub fn task_stale() -> bool {
+    let cur = exe_path();
+    match task_marker() {
+        Some(p) => !p.eq_ignore_ascii_case(&cur),
+        None => {
+            // 旧版本没有标记文件：任务就是按当前路径建的，补一个即可
+            mark_task_path();
+            false
+        }
+    }
+}
+
 pub fn task_exists() -> bool {
     let line = format!("\"{}\" /Query /TN \"{}\"", schtasks_exe(), TASK_NAME);
     run_hidden(&line) == Some(0)
@@ -152,7 +225,10 @@ pub fn task_create(hour: u32, minute: u32) -> Result<(), String> {
         minute
     );
     match run_hidden(&line) {
-        Some(0) => Ok(()),
+        Some(0) => {
+            mark_task_path();
+            Ok(())
+        }
         Some(c) => Err(format!("schtasks /Create 退出码 {c}（可能被杀毒软件拦截）")),
         None => Err("无法启动 schtasks.exe".into()),
     }
@@ -174,25 +250,49 @@ pub fn disable_all() -> Result<String, String> {
     Ok("已删除注册表自启项与每日计划任务。".to_string())
 }
 
-/// 启动时自愈：期望开启但被人/安全软件删掉的部分重新补上。
+/// 启动时自愈：期望开启但被删、或被指向旧路径的部分重新补上。
 /// 返回需要写进日志的说明。
 pub fn heal(hour: u32, minute: u32) -> Vec<String> {
     let mut notes = Vec::new();
-    if is_enabled() {
+    let want = command_line();
+    let old = current_command();
+    let reg_ok = matches!(&old, Some(v) if v.eq_ignore_ascii_case(&want));
+    // 有自启项但指向别处 = exe 被改名/挪了目录，任务里的路径必然也是旧的
+    let moved = old.is_some() && !reg_ok;
+
+    if reg_ok {
         notes.push("注册表自启：正常".to_string());
     } else {
         match enable() {
-            Ok(()) => notes.push("注册表自启：缺失，已自动补写".to_string()),
-            Err(e) => notes.push(format!("注册表自启：缺失，补写失败（{e}）")),
+            Ok(()) => {
+                if moved {
+                    notes.push(format!(
+                        "注册表自启：路径已变更，旧值 {} 已改写为新路径",
+                        old.unwrap_or_default()
+                    ));
+                } else {
+                    notes.push("注册表自启：缺失，已自动补写".to_string());
+                }
+            }
+            Err(e) => notes.push(format!("注册表自启：无效，补写失败（{e}）")),
         }
     }
-    if task_exists() {
-        notes.push("每日任务：存在".to_string());
-    } else {
+
+    if !task_exists() {
         match task_create(hour, minute) {
             Ok(()) => notes.push(format!("每日任务：缺失，已自动补建（{:02}:{:02}）", hour, minute)),
             Err(e) => notes.push(format!("每日任务：缺失，补建失败（{e}）")),
         }
+    } else if moved || task_stale() {
+        // 任务由提权创建，普通权限改不了它；先原样重写一次试试，不行就提示提权重装
+        match task_create(hour, minute) {
+            Ok(()) => notes.push("每日任务：路径已随自启项一起更新".to_string()),
+            Err(_) => notes.push(
+                "每日任务：仍指向旧路径，需提权重装（面板点「开机自启」按钮即可）".to_string(),
+            ),
+        }
+    } else {
+        notes.push("每日任务：存在".to_string());
     }
     notes
 }
