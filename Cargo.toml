@@ -1,0 +1,23 @@
+[package]
+name = "clockout-reminder"
+version = "2.1.0"
+edition = "2021"
+description = "下班打卡强提醒 (Rust 重写版, 纯 Win32, 单文件免依赖)"
+build = "build.rs"
+
+[[bin]]
+name = "clockout-reminder"
+path = "src/main.rs"
+
+[dependencies]
+qrcode = { version = "0.14", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package."*"]
+opt-level = "z"
