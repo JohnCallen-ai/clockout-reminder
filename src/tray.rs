@@ -63,6 +63,106 @@ fn icon_pixels(size: i32) -> Vec<u32> {
 pub unsafe fn make_icon(_dpi: i32) -> HICON {
     let size = 32;
     let px = icon_pixels(size);
+    icon_from_pixels(&px, size)
+}
+
+fn base_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    d.hWnd = hwnd;
+    d.uID = TRAY_ID;
+    d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    d.uCallbackMessage = crate::ui::WM_TRAY;
+    d.hIcon = icon;
+    d
+}
+
+fn put_tip(d: &mut NOTIFYICONDATAW, tip: &str) {
+    let w: Vec<u16> = tip.encode_utf16().take(127).collect();
+    for (i, c) in w.iter().enumerate() {
+        d.szTip[i] = *c;
+    }
+    d.szTip[w.len()] = 0;
+}
+
+fn put_str(dst: &mut [u16], s: &str) {
+    let w: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
+    for (i, c) in w.iter().enumerate() {
+        dst[i] = *c;
+    }
+    dst[w.len()] = 0;
+}
+
+/// 弹一条托盘气泡（提前 N 分钟的预告）。不发声，所以带 NIIF_NOSOUND。
+/// 注意：Win10/11 的「专注助手」会把气泡吞掉，所以这只是预告，
+/// 真正保证不漏卡的是 16:59 的全屏霸屏。
+pub unsafe fn balloon(hwnd: HWND, title: &str, text: &str) {
+    let mut d = base_data(hwnd, 0);
+    d.uFlags = NIF_INFO;
+    d.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    d.uTimeoutOrVersion = 10_000;
+    put_str(&mut d.szInfoTitle, title);
+    put_str(&mut d.szInfo, text);
+    Shell_NotifyIconW(NIM_MODIFY, &mut d);
+}
+
+/// 把气泡收掉（弹霸屏前、以及下次弹之前都清一下，
+/// 免得 Win10 通知中心里堆一串过期的「还有 5 分钟」）。
+pub unsafe fn clear_balloon(hwnd: HWND) {
+    let mut d = base_data(hwnd, 0);
+    d.uFlags = NIF_INFO;
+    d.dwInfoFlags = NIIF_NONE;
+    d.szInfo[0] = 0;
+    d.szInfoTitle[0] = 0;
+    Shell_NotifyIconW(NIM_MODIFY, &mut d);
+}
+
+/// 只换图标（16:57 闪烁、弹完恢复）。
+pub unsafe fn set_icon(hwnd: HWND, icon: HICON) {
+    if icon == 0 {
+        return;
+    }
+    let mut d = base_data(hwnd, icon);
+    d.uFlags = NIF_ICON;
+    Shell_NotifyIconW(NIM_MODIFY, &mut d);
+}
+
+/// 报警图标：红底 + 白色感叹号，用于 16:57 的「闪一下」。
+pub unsafe fn make_icon_alert(_dpi: i32) -> HICON {
+    let size = 32;
+    let n = size as f32;
+    let c = n / 2.0;
+    let r = c - n * 0.02;
+    let red: u32 = 0xFF_FF_3B_2F;
+    let white: u32 = 0xFFFF_FFFF;
+    let mut px = vec![0u32; (size * size) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dx = fx - c;
+            let dy = fy - c;
+            if dx * dx + dy * dy > r * r {
+                continue;
+            }
+            let idx = (y * size + x) as usize;
+            px[idx] = red;
+            // 感叹号的竖杠
+            let bar = fx >= c - n * 0.055 && fx <= c + n * 0.055 && fy >= n * 0.22 && fy <= n * 0.60;
+            // 下面那个点
+            let ddx = fx - c;
+            let ddy = fy - n * 0.73;
+            let dot = ddx * ddx + ddy * ddy <= (n * 0.06) * (n * 0.06);
+            if bar || dot {
+                px[idx] = white;
+            }
+        }
+    }
+    icon_from_pixels(&px, size)
+}
+
+/// 把 32 位像素做成 HICON（托盘图标、报警图标共用）。
+unsafe fn icon_from_pixels(px: &[u32], size: i32) -> HICON {
     let bi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -91,25 +191,6 @@ pub unsafe fn make_icon(_dpi: i32) -> HICON {
     DeleteObject(hbm as HGDIOBJ);
     DeleteObject(mask as HGDIOBJ);
     icon
-}
-
-fn base_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
-    let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    d.hWnd = hwnd;
-    d.uID = TRAY_ID;
-    d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    d.uCallbackMessage = crate::ui::WM_TRAY;
-    d.hIcon = icon;
-    d
-}
-
-fn put_tip(d: &mut NOTIFYICONDATAW, tip: &str) {
-    let w: Vec<u16> = tip.encode_utf16().take(127).collect();
-    for (i, c) in w.iter().enumerate() {
-        d.szTip[i] = *c;
-    }
-    d.szTip[w.len()] = 0;
 }
 
 pub unsafe fn add(hwnd: HWND, icon: HICON, tip: &str) -> bool {
