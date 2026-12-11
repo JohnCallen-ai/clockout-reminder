@@ -4,7 +4,7 @@
 //!   * 无 Python 运行时、无 PyInstaller 自解压、无 .NET
 //!   * 使用 MinGW 静态链接，不依赖 VC++ 运行库（vcruntime140/msvcp140/ucrtbase）
 //!   * 不引用任何 api-ms-win-* 转发 DLL（Win7 上最常见的「缺少 xxx.dll」元凶）
-//!   * 只用 Windows 2000 起就存在的 user32/gdi32/shell32/advapi32/winmm 老 API
+//!   * 只用 Windows 2000 起就存在的 user32/gdi32/shell32/advapi32 老 API
 //!   * 程序清单声明 Vista~Win11 全兼容 + 系统 DPI 感知，高分屏不糊
 //!
 //! 可靠性设计（v2.1）：
@@ -13,11 +13,15 @@
 //!     程序没在跑就自己起来立刻提醒，已经在跑就只唤醒已有实例
 //!   * 启动自愈：注册表/任务被安全软件删掉后自动补回
 //!   * 全程写 run.log，事后能查清「今天为什么没提醒」
+//!
+//! v2.2：抢前台、提前气泡与图标闪动、自启路径校验、确认留痕、年度安排校准。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod calendar;
 mod config;
+mod days;
 mod fonts;
 mod holiday;
 mod log;
@@ -57,6 +61,9 @@ unsafe fn run() {
     let has = |f: &str| args.iter().any(|a| a.eq_ignore_ascii_case(f));
     let fire = has("--fire");
     let autorun = has("--autorun") || fire;
+
+    // 先把手动校准过的年度安排读进内存，后面的判定全部以此为最高优先级
+    days::init();
 
     if has("--selftest") {
         write_selftest();
@@ -255,11 +262,26 @@ fn write_selftest() {
     ));
     out.push_str(&format!(
         "注册表自启项：{}\n",
-        if autostart::is_enabled() { "存在" } else { "不存在" }
+        match autostart::current_command() {
+            Some(_v) if autostart::is_enabled() => "有效（路径一致）".to_string(),
+            Some(v) => format!("指向旧路径，启动时会自动重写：{v}"),
+            None => "不存在".to_string(),
+        }
     ));
     out.push_str(&format!(
         "每日计划任务：{}\n",
-        if autostart::task_exists() { "存在" } else { "不存在" }
+        if !autostart::task_exists() {
+            "不存在"
+        } else if autostart::task_stale() {
+            "存在，但路径已过期（面板点「开机自启」提权重装）"
+        } else {
+            "存在，路径一致"
+        }
+    ));
+    out.push_str(&format!(
+        "手动校准的天数：今年 {} 天，合计 {} 天\n",
+        days::count_in_year(now.date.y),
+        days::count_in_year(now.date.y) + days::count_in_year(now.date.y + 1)
     ));
     out.push_str(&format!("程序路径：{}\n", autostart::exe_path()));
 
