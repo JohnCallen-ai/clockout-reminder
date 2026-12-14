@@ -4,7 +4,7 @@
 
 在设定时间（默认 16:59）弹出**全屏、置顶、无法用 ESC / Alt+F4 关闭**的提醒窗口，附本地生成的钉钉考勤二维码，勾选确认后才能关闭。带开机自启与每日计划任务双保险，自动避开法定节假日、周末与调休补班。
 
-纯 Rust + 原生 Win32，单文件 **0.78 MB**，不需要安装任何运行库，Win7 SP1 x64 起双击即可运行。
+纯 Rust + 原生 Win32，单文件 **0.76 MB**，不需要安装任何运行库，Win7 SP1 x64 起双击即可运行。
 
 **[⬇ 下载 64 位](https://github.com/JohnCallen-ai/clockout-reminder/releases/latest/download/x64.exe)** ｜ **[⬇ 下载 32 位](https://github.com/JohnCallen-ai/clockout-reminder/releases/latest/download/x86.exe)** ｜ **[源码包](https://github.com/JohnCallen-ai/clockout-reminder/releases/latest/download/default.zip)**
 
@@ -52,7 +52,7 @@ default.zip  cbd5bccb03eb1db372ac80714c11a68a0bb6614e317c04b606bc4254f315609b
 
 ### 留痕
 
-* 勾选确认时写 `last_confirm.txt`（`YYYY-MM-DD HH:MM`），面板底部显示「上次确认打卡：…」，想确认到底点没点过，看这里。
+* 勾选确认时写 `last_confirm.txt`（`YYYY-MM-DD HH:MM`），面板底部显示「上次确认打卡：…」。
 
 ## 使用
 
