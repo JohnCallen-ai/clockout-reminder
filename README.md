@@ -4,7 +4,7 @@
 
 在设定时间（默认 16:59）弹出**全屏、置顶、无法用 ESC / Alt+F4 关闭**的提醒窗口，附本地生成的钉钉考勤二维码，勾选确认后才能关闭。带开机自启与每日计划任务双保险，自动避开法定节假日、周末与调休补班。
 
-纯 Rust + 原生 Win32，单文件 **0.76 MB**，不需要安装任何运行库，Win7 SP1 x64 起双击即可运行。
+纯 Rust + 原生 Win32，单文件 **0.76 MB**，不需要安装任何运行库，Win7 SP1 x64 起双击即可运行。MIT 许可。
 
 **[⬇ 下载 64 位](https://github.com/JohnCallen-ai/clockout-reminder/releases/latest/download/x64.exe)** ｜ **[⬇ 下载 32 位](https://github.com/JohnCallen-ai/clockout-reminder/releases/latest/download/x86.exe)** ｜ **[源码包](https://github.com/JohnCallen-ai/clockout-reminder/releases/latest/download/default.zip)**
 
@@ -117,6 +117,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 ```
 clockout-reminder/
 ├── Cargo.toml
+├── LICENSE                 # MIT
 ├── rust-toolchain.toml     # 固定 1.77.2（Win7 兼容的关键）
 ├── build.rs                # 交叉编译时调用 windres 嵌入图标/清单/版本信息
 ├── build.sh                # 一键构建
@@ -154,4 +155,6 @@ clockout-reminder/
 
 ## 许可
 
-免费自用。
+本项目采用 [MIT 许可证](LICENSE)。可以自由使用、复制、修改、合并、发布、分发、再授权乃至商用，只需在所有副本或实质性部分中保留版权声明与许可声明；软件按「原样」提供，不含任何明示或暗示的担保。
+
+Copyright (c) 2026 JohnCallen-ai

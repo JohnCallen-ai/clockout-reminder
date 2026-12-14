@@ -3,6 +3,8 @@ name = "clockout-reminder"
 version = "2.2.0"
 edition = "2021"
 description = "下班打卡强提醒 (Rust 重写版, 纯 Win32, 单文件免依赖)"
+license = "MIT"
+repository = "https://github.com/JohnCallen-ai/clockout-reminder"
 build = "build.rs"
 
 [[bin]]
